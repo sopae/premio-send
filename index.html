@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://ntfy.sh; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Send a place to the car</title>
+<!--
+  Premio 240 "send me a place" page (30 Nov 2026). One static file: no external scripts, fonts, analytics or logging.
+  The car's mailbox name, its key and the car's name come from the link's #fragment (after the "#"), which the browser
+  never sends to any server, GitHub Pages included. The place is encrypted here (AES-GCM, WebCrypto) and only the
+  encrypted text is posted to ntfy.sh, which the car radio reads and decrypts.
+-->
+<style>
+  :root { --bg: #f4f6f9; --ink: #1b2330; --dim: #5a6676; --line: #c9d2de; --ice: #4fc3f7; --ice-ink: #07202c;
+          --soft: #e3e9f1; --ok: #1e7d3a; --bad: #b3261e; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 440px; margin: 0 auto; padding: 20px 16px 40px; }
+  .eyebrow { font-size: 13px; color: var(--dim); }
+  h1 { font-size: 21px; font-weight: 800; margin: 4px 0 2px; }
+  .car { font-size: 14px; color: var(--dim); margin-bottom: 10px; }
+  input { width: 100%; margin-top: 14px; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    font: inherit; font-size: 16px; background: #fff; color: var(--ink); }
+  input:focus { outline: 2px solid var(--ice); border-color: var(--ice); }
+  button { width: 100%; margin-top: 10px; padding: 14px; border: 0; border-radius: 12px; font: inherit;
+    font-weight: 800; font-size: 16px; background: var(--soft); color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--ice); color: var(--ice-ink); }
+  button:disabled { opacity: .55; cursor: default; }
+  .msg { margin-top: 16px; padding: 12px; border-radius: 10px; font-size: 15px; display: none; }
+  .msg.ok { display: block; background: #e3f4e8; color: var(--ok); }
+  .msg.bad { display: block; background: #fbe6e4; color: var(--bad); }
+  .msg.busy { display: block; background: var(--soft); color: var(--dim); }
+  .foot { margin-top: 18px; font-size: 13px; color: var(--dim); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">On any phone (browser)</div>
+  <h1>Send a place to <span id="carTitle">the car</span></h1>
+  <div class="car" id="carSub"></div>
+
+  <div id="bad" class="msg bad hidden"></div>
+
+  <div id="form">
+    <input id="link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="Paste a WhatsApp or Google Maps link…" maxlength="1500">
+    <button id="sendLink" class="primary">Send link</button>
+
+    <button id="sendHere">📍 Use where I am</button>
+
+    <input id="text" type="text" autocomplete="off" placeholder="Or type a place name…" maxlength="200">
+    <button id="sendText">Search &amp; send</button>
+
+    <div id="msg" class="msg"></div>
+
+    <div class="foot">The place is locked to this car: it is encrypted on this phone, and the relay (ntfy.sh) only
+      passes on the locked text, which it forgets within hours. Nothing about you is stored by this page.</div>
+  </div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---- the car's details from the #fragment (never sent to any server) ----
+  function readFragment() {
+    var h = (location.hash || "").replace(/^#/, "");
+    var out = {};
+    h.split("&").forEach(function (kv) {
+      var i = kv.indexOf("=");
+      if (i <= 0) return;
+      try { out[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1)); } catch (e) { /* bad escape */ }
+    });
+    return out;
+  }
+
+  function b64urlToBytes(s) {
+    s = s.replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    var bin = atob(s), b = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+    return b;
+  }
+
+  function bytesToB64(b) {
+    var s = "";
+    for (var i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+
+  var frag = readFragment();
+  var topic = frag.t || "";
+  var keyBytes = null;
+  try { keyBytes = frag.k ? b64urlToBytes(frag.k) : null; } catch (e) { keyBytes = null; }
+  var car = (frag.c || "").slice(0, 30);
+
+  if (car) { $("carTitle").textContent = car; }
+
+  function fatal(text) {
+    $("bad").textContent = text;
+    $("bad").classList.remove("hidden");
+    $("form").classList.add("hidden");
+  }
+
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(topic) || !keyBytes || keyBytes.length !== 32) {
+    fatal("This page needs the car's QR code. Scan the code on the car screen again.");
+    return;
+  }
+  if (!window.crypto || !window.crypto.subtle || !window.fetch) {
+    fatal("This browser can't lock the place for the car. Please open the link in Chrome, Safari or Firefox.");
+    return;
+  }
+
+  var keyPromise = crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
+
+  // ---- sending ----
+  var busy = false;
+  function setBusy(b) {
+    busy = b;
+    ["sendLink", "sendHere", "sendText"].forEach(function (id) { $(id).disabled = b; });
+  }
+  function show(kind, text) {
+    var m = $("msg");
+    m.className = "msg " + kind;
+    m.textContent = text;
+  }
+
+  // {v:1, type, ..., ts} → AES-GCM with a fresh 12-byte IV → base64(IV || ciphertext || tag) → POST to ntfy.sh/<topic>
+  function send(payload) {
+    if (busy) return;
+    payload.v = 1;
+    payload.ts = Date.now();
+    setBusy(true);
+    show("busy", "Sending…");
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var plain = new TextEncoder().encode(JSON.stringify(payload));
+    keyPromise.then(function (key) {
+      return crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, tagLength: 128 }, key, plain);
+    }).then(function (ct) {
+      var c = new Uint8Array(ct), all = new Uint8Array(iv.length + c.length);
+      all.set(iv, 0); all.set(c, iv.length);
+      return fetch("https://ntfy.sh/" + topic, {
+        method: "POST", body: bytesToB64(all), mode: "cors", credentials: "omit",
+        referrerPolicy: "no-referrer", cache: "no-store"
+      });
+    }).then(function (res) {
+      if (!res.ok) throw new Error("relay answered " + res.status);
+      show("ok", "Sent ✓ It appears on the car screen within about 15 seconds (the car needs internet).");
+      $("link").value = ""; $("text").value = "";
+    }).catch(function (e) {
+      show("bad", "Not sent: " + (e && e.message ? e.message : "no connection") + ". Check this phone's internet and try again.");
+    }).then(function () { setBusy(false); });
+  }
+
+  $("sendLink").addEventListener("click", function () {
+    var v = $("link").value.trim();
+    if (!v) { show("bad", "Paste a link first (in WhatsApp: tap the location, then Share or Copy)."); return; }
+    if (v.length > 1500) { show("bad", "That link is too long."); return; }
+    send({ type: "link", url: v });
+  });
+
+  $("sendText").addEventListener("click", function () {
+    var v = $("text").value.trim();
+    if (!v) { show("bad", "Type a place name first, e.g. \"Mama Lucy Hospital\"."); return; }
+    send({ type: "text", q: v.slice(0, 200) });
+  });
+
+  $("sendHere").addEventListener("click", function () {
+    if (busy) return;
+    if (!navigator.geolocation) { show("bad", "This browser can't tell where you are. Paste a link instead."); return; }
+    setBusy(true);
+    show("busy", "Finding where you are…");
+    navigator.geolocation.getCurrentPosition(function (p) {
+      setBusy(false);
+      var acc = p.coords.accuracy;
+      send({ type: "pos", lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6),
+             acc: isFinite(acc) ? Math.round(acc) : undefined });
+    }, function (err) {
+      setBusy(false);
+      var why = err && err.code === 1 ? "Location permission was refused." :
+                err && err.code === 3 ? "Finding your location took too long." : "Your location isn't available.";
+      show("bad", why + " You can paste a link or type a place instead.");
+    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 30000 });
+  });
+
+  ["link", "text"].forEach(function (id) {
+    $(id).addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); $(id === "link" ? "sendLink" : "sendText").click(); }
+    });
+  });
+})();
+</script>
+</body>
+</html>
